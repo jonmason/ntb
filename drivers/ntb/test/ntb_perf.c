@@ -1223,7 +1223,7 @@ static ssize_t perf_dbgfs_read_info(struct file *filep, char __user *ubuf,
 			test_bit(PERF_STS_LNKUP, &peer->sts) ? "up" : "down");
 
 		pos += scnprintf(buf + pos, buf_size - pos,
-			"\tOut buffer addr 0x%pK\n", peer->outbuf);
+			"\tOut buffer addr 0x%p\n", peer->outbuf);
 
 		pos += scnprintf(buf + pos, buf_size - pos,
 			"\tOut buff phys addr %pap\n", &peer->out_phys_addr);
@@ -1241,7 +1241,7 @@ static ssize_t perf_dbgfs_read_info(struct file *filep, char __user *ubuf,
 		}
 
 		pos += scnprintf(buf + pos, buf_size - pos,
-			"\tIn buffer addr 0x%pK\n", peer->inbuf);
+			"\tIn buffer addr 0x%p\n", peer->inbuf);
 
 		pos += scnprintf(buf + pos, buf_size - pos,
 			"\tIn buffer size %pa\n", &peer->inbuf_size);

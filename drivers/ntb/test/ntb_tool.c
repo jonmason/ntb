@@ -667,7 +667,7 @@ static ssize_t tool_mw_trans_read(struct file *filep, char __user *ubuf,
 			 inmw->pidx);
 
 	off += scnprintf(buf + off, buf_size - off,
-			 "Window Address \t0x%pK\n", inmw->mm_base);
+			 "Window Address \t0x%p\n", inmw->mm_base);
 
 	off += scnprintf(buf + off, buf_size - off,
 			 "DMA Address    \t%pad\n",
@@ -900,7 +900,7 @@ static ssize_t tool_peer_mw_trans_read(struct file *filep, char __user *ubuf,
 	}
 
 	off += scnprintf(buf + off, buf_size - off,
-			 "Virtual address     \t0x%pK\n", outmw->io_base);
+			 "Virtual address     \t0x%p\n", outmw->io_base);
 
 	off += scnprintf(buf + off, buf_size - off,
 			 "Phys Address        \t%pap\n", &map_base);
