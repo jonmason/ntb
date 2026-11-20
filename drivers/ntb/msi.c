@@ -107,6 +107,8 @@ int ntb_msi_setup_mws(struct ntb_dev *ntb)
 
 	scoped_guard (msi_descs_lock, &ntb->pdev->dev) {
 		desc = msi_first_desc(&ntb->pdev->dev, MSI_DESC_ASSOCIATED);
+		if (!desc)
+			return -ENODEV;
 		addr = desc->msg.address_lo + ((uint64_t)desc->msg.address_hi << 32);
 	}
 
