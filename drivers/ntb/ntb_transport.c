@@ -2128,7 +2128,7 @@ static void ntb_send_link_down(struct ntb_transport_qp *qp)
 
 static bool ntb_dma_filter_fn(struct dma_chan *chan, void *node)
 {
-	return dev_to_node(&chan->dev->device) == (int)(unsigned long)node;
+	return dev_to_node(dmaengine_chan_dev(chan)) == (int)(unsigned long)node;
 }
 
 /**
