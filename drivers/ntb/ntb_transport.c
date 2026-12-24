@@ -58,6 +58,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/seq_file.h>
 #include <linux/types.h>
@@ -151,7 +152,12 @@ struct ntb_transport_qp {
 	u64 qp_bit;
 
 	struct ntb_rx_info __iomem *rx_info;
-	struct ntb_rx_info *remote_rx_info;
+	/*
+	 * Points into the inbound MW buffer. Read under rcu_read_lock();
+	 * ntb_unpublish_mw() clears it, and the MW is freed only after the
+	 * readers that still hold it are done.
+	 */
+	struct ntb_rx_info __rcu *remote_rx_info;
 
 	void (*tx_handler)(struct ntb_transport_qp *qp, void *qp_data,
 			   void *data, int len);
@@ -518,9 +524,11 @@ static int ntb_qp_debugfs_stats_show(struct seq_file *s, void *v)
 	seq_printf(s, "tx_err_no_buf - %llu\n", qp->tx_err_no_buf);
 	seq_printf(s, "tx_mw - \t0x%p\n", qp->tx_mw);
 	seq_printf(s, "tx_index (H) - \t%u\n", qp->tx_index);
-	remote_rx_info = READ_ONCE(qp->remote_rx_info);
+	rcu_read_lock();
+	remote_rx_info = rcu_dereference(qp->remote_rx_info);
 	if (remote_rx_info)
 		seq_printf(s, "RRI (T) - \t%u\n", remote_rx_info->entry);
+	rcu_read_unlock();
 	seq_printf(s, "tx_max_entry - \t%u\n", qp->tx_max_entry);
 	seq_printf(s, "free tx - \t%u\n", ntb_transport_tx_free_entry(qp));
 	seq_putc(s, '\n');
@@ -592,6 +600,7 @@ static int ntb_transport_setup_qp_mw(struct ntb_transport_ctx *nt,
 	struct ntb_transport_mw *mw;
 	struct ntb_dev *ndev = nt->ndev;
 	struct ntb_queue_entry *entry;
+	struct ntb_rx_info *remote_rx_info;
 	unsigned int rx_size, num_qps_mw;
 	unsigned int mw_num, mw_count, qp_count;
 	unsigned int i;
@@ -614,8 +623,7 @@ static int ntb_transport_setup_qp_mw(struct ntb_transport_ctx *nt,
 	rx_size = (unsigned int)mw->xlat_size / num_qps_mw;
 	qp->rx_buff = mw->virt_addr + rx_size * (qp_num / mw_count);
 	rx_size -= sizeof(struct ntb_rx_info);
-
-	WRITE_ONCE(qp->remote_rx_info, qp->rx_buff + rx_size);
+	remote_rx_info = qp->rx_buff + rx_size;
 
 	/* Due to housekeeping, there must be atleast 2 buffs */
 	qp->rx_max_frame = min(transport_mtu, rx_size / 2);
@@ -639,7 +647,8 @@ static int ntb_transport_setup_qp_mw(struct ntb_transport_ctx *nt,
 		qp->rx_alloc_entry++;
 	}
 
-	qp->remote_rx_info->entry = qp->rx_max_entry - 1;
+	remote_rx_info->entry = qp->rx_max_entry - 1;
+	rcu_assign_pointer(qp->remote_rx_info, remote_rx_info);
 
 	/* setup the hdr offsets with 0's */
 	for (i = 0; i < qp->rx_max_entry; i++) {
@@ -778,20 +787,25 @@ static void ntb_transport_msi_desc_changed(void *data)
 	ntb_peer_db_set(nt->ndev, nt->msi_db_mask);
 }
 
-static void ntb_free_mw(struct ntb_transport_ctx *nt, int num_mw)
+/* Drop references from every QP using this MW. */
+static void ntb_unpublish_mw(struct ntb_transport_ctx *nt, int num_mw)
+{
+	unsigned int i;
+
+	for (i = num_mw; i < nt->qp_count; i += nt->mw_count) {
+		nt->qp_vec[i].rx_buff = NULL;
+		RCU_INIT_POINTER(nt->qp_vec[i].remote_rx_info, NULL);
+	}
+}
+
+/* Free an MW whose references ntb_unpublish_mw() has dropped. */
+static void __ntb_free_mw(struct ntb_transport_ctx *nt, int num_mw)
 {
 	struct ntb_transport_mw *mw = &nt->mw_vec[num_mw];
 	struct device *dma_dev = ntb_get_dma_dev(nt->ndev);
-	unsigned int i;
 
 	if (!mw->virt_addr)
 		return;
-
-	/* Drop references from every QP using this MW. */
-	for (i = num_mw; i < nt->qp_count; i += nt->mw_count) {
-		nt->qp_vec[i].rx_buff = NULL;
-		WRITE_ONCE(nt->qp_vec[i].remote_rx_info, NULL);
-	}
 
 	ntb_mw_clear_trans(nt->ndev, PIDX, num_mw);
 	dma_free_attrs(dma_dev, mw->alloc_size, mw->alloc_addr,
@@ -801,6 +815,41 @@ static void ntb_free_mw(struct ntb_transport_ctx *nt, int num_mw)
 	mw->alloc_size = 0;
 	mw->alloc_addr = NULL;
 	mw->virt_addr = NULL;
+}
+
+/*
+ * ntb_transport_tx_free_entry() can run in a client's TX path at any time,
+ * also during a link-down cleanup: after dropping the references, wait for
+ * readers that still hold the old remote_rx_info before freeing.
+ */
+static void ntb_free_mw(struct ntb_transport_ctx *nt, int num_mw)
+{
+	if (!nt->mw_vec[num_mw].virt_addr)
+		return;
+
+	ntb_unpublish_mw(nt, num_mw);
+	synchronize_rcu();
+	__ntb_free_mw(nt, num_mw);
+}
+
+/* Free all MWs, with one wait for readers. */
+static void ntb_free_mws(struct ntb_transport_ctx *nt)
+{
+	bool allocated = false;
+	int i;
+
+	for (i = 0; i < nt->mw_count; i++) {
+		if (!nt->mw_vec[i].virt_addr)
+			continue;
+		ntb_unpublish_mw(nt, i);
+		allocated = true;
+	}
+	if (!allocated)
+		return;
+
+	synchronize_rcu();
+	for (i = 0; i < nt->mw_count; i++)
+		__ntb_free_mw(nt, i);
 }
 
 static int ntb_alloc_mw_buffer(struct ntb_transport_mw *mw,
@@ -948,9 +997,11 @@ static void ntb_qp_link_down_reset(struct ntb_transport_qp *qp)
 	struct ntb_rx_info *remote_rx_info;
 
 	ntb_qp_link_context_reset(qp);
-	remote_rx_info = READ_ONCE(qp->remote_rx_info);
+	rcu_read_lock();
+	remote_rx_info = rcu_dereference(qp->remote_rx_info);
 	if (remote_rx_info)
 		remote_rx_info->entry = qp->rx_max_entry - 1;
+	rcu_read_unlock();
 }
 
 static void ntb_transport_schedule_qp_link(struct ntb_transport_qp *qp,
@@ -1040,8 +1091,7 @@ static void ntb_transport_link_cleanup(struct ntb_transport_ctx *nt)
 			cancel_delayed_work_sync(&qp->link_work);
 		}
 
-	for (i = 0; i < nt->mw_count; i++)
-		ntb_free_mw(nt, i);
+	ntb_free_mws(nt);
 
 	/* The scratchpad registers keep the values if the remote side
 	 * goes down, blast them now to give them a sane value the next
@@ -1175,8 +1225,7 @@ static void ntb_transport_link_work(struct work_struct *work)
 	return;
 
 out1:
-	for (i = 0; i < nt->mw_count; i++)
-		ntb_free_mw(nt, i);
+	ntb_free_mws(nt);
 
 	/* if there's an actual failure, we should just bail */
 	if (rc < 0)
@@ -1504,10 +1553,9 @@ static void ntb_transport_free(struct ntb_client *self, struct ntb_dev *ndev)
 	ntb_link_disable(ndev);
 	ntb_clear_ctx(ndev);
 
-	for (i = nt->mw_count; i--; ) {
-		ntb_free_mw(nt, i);
+	ntb_free_mws(nt);
+	for (i = nt->mw_count; i--; )
 		iounmap(nt->mw_vec[i].vbase);
-	}
 
 	kfree(nt->qp_vec);
 	kfree(nt->mw_vec);
@@ -2571,14 +2619,18 @@ EXPORT_SYMBOL_GPL(ntb_transport_max_size);
 
 unsigned int ntb_transport_tx_free_entry(struct ntb_transport_qp *qp)
 {
-	struct ntb_rx_info *remote_rx_info = READ_ONCE(qp->remote_rx_info);
+	struct ntb_rx_info *remote_rx_info;
 	unsigned int head = qp->tx_index;
 	unsigned int tail;
 
-	if (!remote_rx_info)
+	rcu_read_lock();
+	remote_rx_info = rcu_dereference(qp->remote_rx_info);
+	if (!remote_rx_info) {
+		rcu_read_unlock();
 		return 0;
-
+	}
 	tail = remote_rx_info->entry;
+	rcu_read_unlock();
 
 	return tail >= head ? tail - head : qp->tx_max_entry + tail - head;
 }
