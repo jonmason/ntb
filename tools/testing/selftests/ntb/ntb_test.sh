@@ -455,7 +455,14 @@ function msi_test()
 	for ((i = 0; i < $CNT; i++)); do
 		START=$(read_file $REM/../irq${i}_occurrences)
 		write_file $i $LOC/trigger
-		END=$(read_file $REM/../irq${i}_occurrences)
+
+		# The trigger is a posted write and the interrupt is
+		# asynchronous: poll for about a second (longer over ssh).
+		for ((j = 0; j < 100; j++)); do
+			END=$(read_file $REM/../irq${i}_occurrences)
+			[[ $END != $START ]] && break
+			sleep 0.01
+		done
 
 		if [[ $(($END - $START)) != 1 ]]; then
 			echo "MSI did not trigger the interrupt on the remote side!" >&2
